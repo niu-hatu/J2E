@@ -1,0 +1,6 @@
+j2e/target/
+j2e/target-test-scratch/
+**/*.db-wal
+**/*.db-shm
+**/.j2e-bundle-version
+

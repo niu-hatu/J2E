@@ -1,0 +1,3 @@
+# Static MSVC C runtime: the release exe then needs no VC++ redistributable (green app).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
