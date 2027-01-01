@@ -4,8 +4,16 @@
 //! model files and onnxruntime.dll and extracts them once into `data_dir()` (or again when the
 //! embedded build changes). Runtime state stays in the normal `%LOCALAPPDATA%\J2E` location.
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path};
+
+/// One embedded asset: either raw bytes or a raw-DEFLATE payload plus its original length.
+pub struct Bundled {
+    pub rel: &'static str,
+    pub data: &'static [u8],
+    pub raw_len: usize,
+    pub deflate: bool,
+}
 
 include!(concat!(env!("OUT_DIR"), "/bundle.rs"));
 
@@ -42,33 +50,52 @@ pub fn ensure_assets(dir: &Path) -> Result<bool, String> {
     }
     let marker_path = dir.join(".j2e-bundle-version");
     let same_version = fs::read_to_string(&marker_path).is_ok_and(|v| v == BUNDLE_VERSION);
-    let all_present = BUNDLE_FILES.iter().all(|(rel, bytes)| {
-        safe_relative(rel)
-            && fs::metadata(dir.join(rel))
-                .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+    let all_present = BUNDLED_FILES.iter().all(|b| {
+        safe_relative(b.rel)
+            && fs::metadata(dir.join(b.rel))
+                .is_ok_and(|m| m.is_file() && m.len() == b.raw_len as u64)
     });
     if same_version && all_present {
         return Ok(false);
     }
     fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let total: u64 = BUNDLE_FILES.iter().map(|(_, b)| b.len() as u64).sum();
+    let total: u64 = BUNDLED_FILES.iter().map(|b| b.raw_len as u64).sum();
     eprintln!(
         "J2E: extracting bundled models to {} ({:.0} MB, first run only)",
         dir.display(),
         total as f64 / 1_048_576.0
     );
-    for (rel, bytes) in BUNDLE_FILES {
-        if !safe_relative(rel) {
-            return Err(format!("unsafe bundled asset path: {rel}"));
+    for item in BUNDLED_FILES {
+        if !safe_relative(item.rel) {
+            return Err(format!("unsafe bundled asset path: {}", item.rel));
         }
-        let path = dir.join(rel);
+        let path = dir.join(item.rel);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
-        if same_version && path.metadata().is_ok_and(|m| m.len() == bytes.len() as u64) {
+        if same_version && path.metadata().is_ok_and(|m| m.len() == item.raw_len as u64) {
             // The marker already confirmed this build; only repair the missing/short entry.
             continue;
         }
+        let decoded;
+        let bytes: &[u8] = if item.deflate {
+            let mut v = Vec::with_capacity(item.raw_len);
+            flate2::read::DeflateDecoder::new(item.data)
+                .read_to_end(&mut v)
+                .map_err(|e| format!("unpack {}: {e}", item.rel))?;
+            if v.len() != item.raw_len {
+                return Err(format!(
+                    "unpack {}: size {} != expected {}",
+                    item.rel,
+                    v.len(),
+                    item.raw_len
+                ));
+            }
+            decoded = v;
+            &decoded
+        } else {
+            item.data
+        };
         write_atomic(&path, bytes)?;
     }
     write_atomic(&marker_path, BUNDLE_VERSION.as_bytes())?;

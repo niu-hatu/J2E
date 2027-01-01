@@ -13,14 +13,17 @@ third-party components. Their licenses remain with their respective authors.
 - **ZeroPoint-MT-ja-en-0.06B-v0.1** (`encoder_int8.onnx`, `decoder_int8.onnx`, tokenizer and
   target files) — Apache-2.0. Author: Progmate Inc. / ZeroPoint AI.
   https://huggingface.co/ZeroPoint-AI/ZeroPoint-MT-ja-en-0.06B-v0.1.
+- **ZeroPoint-MT-en-ja-0.06B-v0.1** (`encoder_int8.onnx`, `decoder_int8.onnx`, tokenizer and
+  target files) — Apache-2.0. Author: Progmate Inc. / ZeroPoint AI.
+  https://huggingface.co/ZeroPoint-AI/ZeroPoint-MT-en-ja-0.06B-v0.1.
 - **CAM++ speaker embedding model** (`campplus_zh_en.onnx`, from
   `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx`) — Apache-2.0, 3D-Speaker /
   ModelScope `iic/speech_campplus_sv_zh_en_16k-common_advanced`, distributed through
   sherpa-onnx. https://github.com/k2-fsa/sherpa-onnx,
   https://www.modelscope.cn/models/iic/speech_campplus_sv_zh_en_16k-common_advanced.
 - **Rust crate dependencies** (ratatui, crossterm, rusqlite, windows, serde_json, unicode-width,
-  and transitive crates) retain their respective licenses in `j2e/Cargo.lock` and crates.io
-  metadata.
+  flate2/miniz_oxide for bundle compression, and transitive crates) retain their respective licenses
+  in `j2e/Cargo.lock` and crates.io metadata.
 
 The demo speaker names (Pikachu, Bulbasaur, Charmander, and so on) are display labels only and are
 not affiliated with or endorsed by Nintendo, Creatures, or GAME FREAK.

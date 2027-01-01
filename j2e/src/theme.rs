@@ -188,13 +188,28 @@ pub fn show() -> Style {
 pub fn desc() -> Style {
     Style::default().fg(palette().desc)
 }
-/// Speaker chip: a distinct hue per cluster id (1-based), always shown with the speaker name.
-pub fn speaker(id: usize) -> Style {
+/// One distinct hue per speaker cluster id (1-based), shared by chips and row gutters.
+pub fn speaker_color(id: usize) -> Color {
+    palette().speakers[id.saturating_sub(1) % palette().speakers.len()]
+}
+
+/// High-contrast filled speaker badge (colour + name; never colour alone).
+pub fn speaker_badge(id: usize) -> Style {
     if id == 0 {
         Style::default().fg(palette().muted)
     } else {
         Style::default()
-            .fg(palette().speakers[(id - 1) % palette().speakers.len()])
+            .fg(palette().invert_fg)
+            .bg(speaker_color(id))
             .add_modifier(Modifier::BOLD)
+    }
+}
+
+/// Coloured row gutter for transcript lines belonging to a speaker cluster.
+pub fn speaker_bar(id: usize) -> Style {
+    if id == 0 {
+        Style::default().fg(palette().dim)
+    } else {
+        Style::default().fg(speaker_color(id))
     }
 }

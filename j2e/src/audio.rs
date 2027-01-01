@@ -406,10 +406,9 @@ unsafe fn init_and_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::asr::LangMode;
 
     fn start(epoch: u64) -> AsrMsg {
-        AsrMsg::Start { beam: 4, mode: LangMode::Auto, start_lang: "ja".into(), epoch }
+        AsrMsg::Start { beam: 4, start_lang: "ja".into(), epoch }
     }
 
     /// The worker's queue order *is* the contract: this capture's `Start` is queued before the

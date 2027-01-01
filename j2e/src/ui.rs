@@ -1,4 +1,4 @@
-//! TUI renderer: monochrome palette + Tol bright accents, 4 tabs (Live · History · Devices · Settings).
+//! TUI renderer: monochrome palette + Tol bright accents, 3 tabs (Live · History · Settings).
 //!
 //! Colour roles (same as Chromophore): cyan = live / now / current only; blue = metadata
 //! (language badge, model names); light slate = transcript / translation body; white = committed
@@ -52,7 +52,6 @@ pub fn draw(frame: &mut Frame, app: &App) {
     match app.tab {
         Tab::Live => draw_live(frame, app, body),
         Tab::History => draw_history(frame, app, body),
-        Tab::Devices => draw_devices(frame, app, body),
         Tab::Settings => draw_settings(frame, app, body),
     }
     draw_footer(frame, app, footer);
@@ -139,8 +138,12 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled("→", theme::accent_bold()),
         Span::styled("A ", theme::brand()),
         Span::styled("J2E", theme::brand()),
-        Span::styled(" LIVE CAPTIONS ", theme::dim()),
     ];
+    if !narrow {
+        spans.push(Span::styled(" LIVE CAPTIONS ", theme::dim()));
+    } else {
+        spans.push(Span::styled(" ", theme::base()));
+    }
     let mut x = area.x + spans.iter().map(|s| s.content.width() as u16).sum::<u16>();
     for (i, label) in labels.iter().enumerate() {
         let tab = Tab::from_idx(i);
@@ -170,9 +173,10 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         right.push(Span::styled("○ IDLE ", theme::dim()));
     }
-    if !app.cur_lang.is_empty() {
-        right.push(Span::styled(format!(" {} ", app.cur_lang.to_uppercase()), theme::show()));
-    }
+    right.push(Span::styled(
+        format!(" {} ", app.out_mode.title()),
+        theme::show(),
+    ));
     let n = app.level_bars();
     let mut meter = String::new();
     for i in 0..8 {
@@ -228,16 +232,18 @@ fn draw_live(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(section_line("① Transcript", &right, area.width as usize)),
         head,
     );
+    let mode = app.out_mode.title();
+    let target = app.out_mode.target();
     let hint_txt = if narrow {
         if app.listening {
-            " English full width · s: spoken source · ticker = live draft · Space stop"
+            format!(" mode {mode} · output {target} · s: spoken source · ticker = live draft · Space stop")
         } else {
-            " Press Space to start listening to system audio (WASAPI loopback)"
+            " Press Space to start listening to system audio (WASAPI loopback)".to_string()
         }
     } else if app.listening {
-        " Left: spoken text · Right: English translation · settled lines stay; bottom 3 rows are the live ticker · Space stop"
+        format!(" Left: spoken source · Right: output {target} (mode {mode}) · settled lines stay; bottom 3 rows are the live ticker · Space stop")
     } else {
-        " Press Space to start listening to system audio (WASAPI loopback)"
+        " Press Space to start listening to system audio (WASAPI loopback)".to_string()
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(hint_txt, theme::dim()))),
@@ -256,20 +262,20 @@ fn draw_live(frame: &mut Frame, app: &App, area: Rect) {
     let head_line = if narrow {
         if app.src_view {
             Line::from(vec![
-                Span::styled(" source", theme::bold()),
-                Span::styled("  ·  s: english", theme::dim()),
+                Span::styled("   source", theme::bold()),
+                Span::styled("  ·  s: output", theme::dim()),
             ])
         } else {
             Line::from(vec![
-                Span::styled(" english", theme::bold()),
+                Span::styled(format!("   output · {target}"), theme::bold()),
                 Span::styled("  ·  s: source", theme::dim()),
             ])
         }
     } else {
         Line::from(vec![
-            Span::styled(format!(" {:<width$}", "source", width = lw - 1), theme::bold()),
+            Span::styled(format!("  {:<width$}", "source", width = lw.saturating_sub(2)), theme::bold()),
             Span::styled(" │ ", theme::divider()),
-            Span::styled(" english", theme::bold()),
+            Span::styled(format!(" output · {target}"), theme::bold()),
         ])
     };
     frame.render_widget(Paragraph::new(head_line), cols);
@@ -311,16 +317,20 @@ fn draw_live(frame: &mut Frame, app: &App, area: Rect) {
     if show_strip {
         let sw = strip.width as usize;
         let mut lines: Vec<Line<'static>> = Vec::new();
-        let mut div = String::from("─ LIVE ");
+        let mut div_spans: Vec<Span<'static>> = vec![Span::styled("─ LIVE ", theme::dim())];
+        let mut used = sw.min(7);
         if app.last_speaker > 0 {
-            div.push_str(&format!("· {} ", crate::speaker::speaker_name(app.last_speaker)));
+            div_spans.push(Span::styled("· ", theme::dim()));
+            let badge = format!(" {} ", crate::speaker::speaker_name(app.last_speaker));
+            div_spans.push(Span::styled(badge.clone(), theme::speaker_badge(app.last_speaker)));
+            div_spans.push(Span::styled(" ", theme::dim()));
+            used += 3 + badge.width();
         }
-        div.push('─');
-        let used = div.width();
-        if used < sw {
-            div.push_str(&"─".repeat(sw - used));
+        let rest = sw.saturating_sub(used);
+        if rest > 0 {
+            div_spans.push(Span::styled("─".repeat(rest), theme::dim()));
         }
-        lines.push(Line::from(Span::styled(div, theme::dim())));
+        lines.push(Line::from(div_spans));
         let src_txt = if app.live_src.is_empty() {
             if app.listening { " listening…".to_string() } else { String::new() }
         } else {
@@ -331,8 +341,10 @@ fn draw_live(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(truncate(&src_txt, sw.saturating_sub(1)), theme::desc()),
         ]));
         let mut tr_line: Vec<Span<'static>> = vec![Span::styled("→", theme::accent())];
-        let txt = if app.cur_lang == "en" {
-            " (English source)".to_string()
+        let txt = if app.live_src.is_empty() {
+            if app.listening { " …".to_string() } else { String::new() }
+        } else if app.out_mode.dir_for(&app.live_lang).is_none() {
+            format!(" ({} passthrough)", app.live_lang.to_uppercase())
         } else if !app.trans_on {
             " (translation off)".to_string()
         } else if app.mt_down || app.live_err {
@@ -377,7 +389,7 @@ fn draw_history(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                " saved source + translation · / filter · y copy · E export",
+                " saved source + output · y copy · / filter · E export",
                 theme::dim(),
             ))),
             filter_row,
@@ -433,7 +445,7 @@ fn draw_history(frame: &mut Frame, app: &App, area: Rect) {
             }
             Row::new(vec![
                 Cell::from(Span::styled(t, sty(theme::dim()))),
-                Cell::from(Span::styled(who, sty(theme::speaker(r.speaker)))),
+                Cell::from(Span::styled(who, sty(theme::speaker_badge(r.speaker)))),
                 Cell::from(Span::styled(r.lang.to_uppercase(), sty(theme::dim()))),
                 Cell::from(Span::styled(r.src.clone(), sty(theme::text()))),
                 Cell::from(Span::styled(
@@ -446,102 +458,27 @@ fn draw_history(frame: &mut Frame, app: &App, area: Rect) {
         .collect();
     let widths = [
         Constraint::Length(8),
-        Constraint::Length(11),
+        Constraint::Length(12),
         Constraint::Length(2),
         Constraint::Percentage(36),
         Constraint::Percentage(47),
     ];
     let table = Table::new(rows, widths)
         .header(
-            Row::new(vec!["time", "speaker", "lg", "source", "english"]).style(theme::bold()),
+            Row::new(vec!["time", "speaker", "lg", "source", "output"]).style(theme::bold()),
         )
         .block(Block::default().borders(Borders::TOP).border_style(theme::divider()));
     frame.render_widget(table, table_area);
 }
 
-fn draw_devices(frame: &mut Frame, app: &App, area: Rect) {
-    let lines = vec![
-        section_line("① Capture", "loopback", area.width as usize),
-        Line::from(vec![
-            Span::styled("   Mode: ", theme::muted()),
-            Span::styled("WASAPI loopback — system playback audio", theme::text()),
-        ]),
-        Line::from(vec![
-            Span::styled("   Device: ", theme::muted()),
-            Span::styled("default output endpoint", theme::text()),
-        ]),
-        Line::from(vec![
-            Span::styled("   Format: ", theme::muted()),
-            Span::styled(app.dev_info.clone(), theme::desc()),
-        ]),
-        Line::from(vec![
-            Span::styled("   State: ", theme::muted()),
-            if app.listening {
-                Span::styled("● capturing", theme::accent_bold())
-            } else {
-                Span::styled("○ idle", theme::muted())
-            },
-        ]),
-        Line::from(Span::styled(
-            "   Microphone input is not wired up yet — loopback captures remote participants only",
-            theme::dim(),
-        )),
-        Line::from(""),
-        section_line("② Recognition", "tinyasr", area.width as usize),
-        Line::from(vec![
-            Span::styled("   Models: ", theme::muted()),
-            Span::styled("ja.tzf · en-es-it-pt.tzf (int4 Zipformer)", theme::text()),
-        ]),
-        Line::from(vec![
-            Span::styled("   Language ID: ", theme::muted()),
-            Span::styled(
-                "tinylid · checks recent speech throughout Auto capture · switches without rewriting saved lines",
-                theme::text(),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("   Langs: ", theme::muted()),
-            Span::styled(if app.langs_info.is_empty() { "—".into() } else { app.langs_info.clone() }, theme::desc()),
-        ]),
-        Line::from(vec![
-            Span::styled("   Speakers: ", theme::muted()),
-            Span::styled("CAM++ ONNX embedding → clusters named after Pokémon (Pikachu, Bulbasaur, …)", theme::text()),
-        ]),
-        Line::from(""),
-        section_line("③ Translation", "ONNX Runtime", area.width as usize),
-        Line::from(vec![
-            Span::styled("   Model: ", theme::muted()),
-            Span::styled("ZeroPoint-MT-ja-en-0.06B · int8 ONNX · 72.8 MB", theme::text()),
-        ]),
-        Line::from(vec![
-            Span::styled("   Decode: ", theme::muted()),
-            Span::styled(
-                format!("beam {} for finished lines · greedy for the live line (b toggles 4↔1)", app.beam),
-                theme::text(),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("   State: ", theme::muted()),
-            if app.mt_ready {
-                Span::styled("ready", theme::ok())
-            } else {
-                Span::styled("loading / not ready", theme::warn())
-            },
-        ]),
-        Line::from(Span::styled(
-            "   onnxruntime.dll: local copy (%LOCALAPPDATA%\\J2E\\bin or beside the exe)",
-            theme::dim(),
-        )),
-    ];
-    frame.render_widget(
-        Paragraph::new(lines).style(theme::base()).wrap(Wrap { trim: false }).scroll((0, 0)),
-        area,
-    );
-}
-
 fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let rows = settings_rows(app);
-    let mut lines = vec![section_line("Settings", "j/k row · Enter / ←→ change", area.width as usize)];
+    debug_assert_eq!(rows.len(), crate::SETTINGS_ROWS);
+    let mut lines = vec![section_line(
+        "Settings",
+        "j/k row · Enter / ←→ change · r device notice",
+        area.width as usize,
+    )];
     for (i, (label, value, editable)) in rows.iter().enumerate() {
         let sel = i == app.settings_sel;
         let hover = *editable && !sel && app.hovered(HitTarget::Setting(i));
@@ -590,9 +527,41 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             app.push_hit(area.x + 2, area.y + 1 + i as u16, area.width.saturating_sub(4), 1, HitTarget::Setting(i));
         }
     }
+
+    // Devices and runtime state live beside the settings instead of in a separate tab.
     lines.push(Line::from(""));
+    lines.push(section_line("Device & models", "loopback · local", area.width as usize));
+    let info_w = (area.width as usize).saturating_sub(12);
+    let info = |label: &str, value: String, style: ratatui::style::Style| {
+        Line::from(vec![
+            Span::styled(format!("  {label:<9}"), theme::muted()),
+            Span::styled(truncate(&value, info_w), style),
+        ])
+    };
+    let capture = if app.listening {
+        "loopback · default output · ● capturing".to_string()
+    } else {
+        "loopback · default output · ○ idle".to_string()
+    };
+    lines.push(info("Capture", capture, theme::text()));
+    lines.push(info("Format", app.dev_info.clone(), theme::desc()));
+    let langs = app.langs_info.clone();
+    lines.push(info(
+        "ASR",
+        if langs.is_empty() { "ja + en tinyasr · tinylid binary ja/en".into() } else { format!("ja + en tinyasr · {langs}") },
+        theme::desc(),
+    ));
+    lines.push(info("Speakers", "CAM++ clusters · Pokémon names + colours".into(), theme::text()));
+    lines.push(info(
+        "MT",
+        format!(
+            "ZeroPoint-MT 0.06B int8 · JA↔EN · {}",
+            if app.mt_ready { "ready" } else { "loading / not ready" }
+        ),
+        if app.mt_ready { theme::ok() } else { theme::warn() },
+    ));
     lines.push(Line::from(Span::styled(
-        " Changes save to state.db immediately · Translation affects newly finished lines",
+        " Changes save immediately · t toggles translation for newly finished lines",
         theme::dim(),
     )));
     frame.render_widget(Paragraph::new(lines).style(theme::base()).wrap(Wrap { trim: false }), area);
@@ -601,19 +570,27 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
 fn settings_rows(app: &App) -> Vec<(String, String, bool)> {
     vec![
         (
-            "Translate ja→en".into(),
+            "Translation (t)".into(),
             if app.trans_on { "ON".into() } else { "OFF".into() },
             true,
         ),
-        ("Language mode".into(), app.lang_mode.label().to_uppercase(), true),
+        ("Mode".into(), app.out_mode.title().into(), true),
+        (
+            "Mode rule".into(),
+            match app.out_mode {
+                crate::OutputMode::JaEn => "JA translated; EN passthrough".into(),
+                crate::OutputMode::EnJa => "EN translated; JA passthrough".into(),
+            },
+            false,
+        ),
         (
             "Beam width".into(),
             format!("{} (4 = quality · 1 = fastest)", app.beam),
             true,
         ),
         ("ASR model".into(), "tinyasr ja + en (int4 Zipformer)".into(), false),
-        ("MT model".into(), "ZeroPoint-MT-ja-en-0.06B int8".into(), false),
-        ("Speakers".into(), "CAM++ embedding · Pokémon names (Pikachu, …)".into(), false),
+        ("MT model".into(), "ZeroPoint-MT 0.06B int8 · JA↔EN".into(), false),
+        ("Speakers".into(), "CAM++ clusters · Pokémon names + colors".into(), false),
         ("Threads".into(), format!("{} (auto)", app.threads), false),
         ("Data folder".into(), "exe folder (portable) or %LOCALAPPDATA%\\J2E".into(), false),
     ]
@@ -652,17 +629,16 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
 
     // context hint
     let hint = match app.tab {
-        Tab::Live => "Space listen/stop · t translate · l language · b beam · s source · j/k scroll · y copy · E export · c clear · ? help",
-        Tab::History => "/ filter · j/k select · y copy · E export · 1-4 tabs",
-        Tab::Devices => "loopback capture info · r notice · 1-4 tabs",
-        Tab::Settings => "j/k row · Enter/←/→ change · 1-4 tabs",
+        Tab::Live => "Space listen/stop · j/k scroll · t translate on/off · l mode · y copy · c clear · s source · b beam · E export · ? help",
+        Tab::History => "j/k select · y copy · / filter · 1-3 tabs · E export",
+        Tab::Settings => "j/k row · Enter/←/→ change · 1-3 tabs · r device notice",
     };
     lines.push(Line::from(Span::styled(
         format!(" {}", truncate(hint, w.saturating_sub(2))),
         theme::dim(),
     )));
 
-    // info line: listening state · elapsed · language · counters · model flags
+    // info line: listening state · elapsed · source/output · counters · model flags
     let mut info: Vec<Span<'static>> = Vec::new();
     info.push(if app.listening {
         Span::styled(" ● capturing", theme::accent_bold())
@@ -671,9 +647,13 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     });
     let s = app.elapsed_s();
     info.push(Span::styled(format!("  {:02}:{:02}", s / 60, s % 60), theme::muted()));
+    info.push(Span::styled(
+        format!("  mode {}", app.out_mode.title()),
+        theme::show(),
+    ));
     if !app.cur_lang.is_empty() {
         info.push(Span::styled(
-            format!("  lang {}", app.cur_lang.to_uppercase()),
+            format!("  src {}", app.cur_lang.to_uppercase()),
             theme::show(),
         ));
         // a hedged probe is a hint beside the active language, never the active language itself
@@ -689,7 +669,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         theme::muted(),
     ));
     info.push(Span::styled(
-        format!("  trans {}", if app.trans_on { "ON" } else { "OFF" }),
+        format!("  t {}", if app.trans_on { "ON" } else { "OFF" }),
         if app.trans_on { theme::ok() } else { theme::warn() },
     ));
     info.push(Span::styled(format!("  beam {}", app.beam), theme::muted()));
@@ -730,22 +710,22 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     let w = 96.min(area.width.saturating_sub(4));
     let keys: [(&str, &str); 18] = [
         ("Space", "start / stop listening (WASAPI loopback)"),
-        ("1-4 / Tab", "switch tab (Live · History · Devices · Settings)"),
-        ("t", "toggle ja→en translation"),
-        ("l", "live language mode: Auto → JA → EN"),
-        ("b", "beam width 4 ↔ 1 (translation quality / speed)"),
+        ("1-3 / Tab", "switch tab (Live · History · Settings)"),
         ("j/k · PgUp/PgDn · g/G", "scroll transcript / move selection"),
+        ("t", "toggle machine translation ON / OFF (mode sets direction)"),
+        ("l", "mode: JA→EN ↔ EN→JA"),
         ("y", "copy transcript or selected history line"),
-        ("E", "export transcript / history to a text file"),
         ("c", "clear the on-screen transcript (Live)"),
         ("/", "filter history (History)"),
         ("Enter ←/→", "change a setting (Settings)"),
-        ("r", "device notice (Devices)"),
+        ("s", "narrow Live: show the spoken source instead of the output"),
+        ("b", "beam width 4 ↔ 1 (translation quality / speed)"),
+        ("E", "export transcript / history to a text file"),
+        ("r", "loopback device notice (Settings)"),
         ("q / Ctrl+C", "quit"),
-        ("s", "narrow Live: show the spoken source instead of the English"),
-        ("Pipeline", "loopback → tinyasr (ja/en) → ZeroPoint-MT ja→en → SQLite"),
+        ("Pipeline", "loopback → tinyasr binary ja/en → ZeroPoint-MT ja↔en → SQLite"),
         ("Latency", "tinyasr's final text becomes a line at once; the live ticker shows the open draft"),
-        ("Speakers", "CAM++ ONNX embedding → Pokémon names, up to 6 clusters"),
+        ("Speakers", "CAM++ clusters → Pokémon names + matching colors"),
         ("?", "close this help"),
     ];
     let half = keys.len().div_ceil(2);
@@ -768,7 +748,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     for i in 0..half {
         let mut spans: Vec<Span<'static>> = Vec::new();
         for col in 0..2 {
-            let idx = i + col * half;
+            let idx = i * 2 + col;
             if let Some((k, d)) = keys.get(idx) {
                 spans.push(Span::styled(
                     format!("{:<width$}", truncate(k, key_w), width = key_w + 1),

@@ -1,10 +1,11 @@
-//! Speech-recognition worker: tinyasr streaming sessions (ja + en) + tinylid language ID +
+//! Speech-recognition worker: tinyasr streaming sessions (ja + en) + tinylid binary language ID +
 //! approximate speaker-turn labels (Speaker 1..N).
 //!
 //! Audio path: WASAPI loopback (16 kHz mono f32) → `Session::push` → events → UI.
-//! Auto mode periodically identifies the language of recent speech for the entire capture. A
-//! confident change starts a recognizer in the new language and replays only unfinalized audio.
-//! Forced modes skip the probe. Captions always carry their own recognizer's language.
+//! Detection is constrained to ja/en and looks only at fresh speech since the last decision, so a
+//! mixed English/Japanese source never dilutes a new utterance with the previous language. A
+//! confirmed change starts a recognizer in the new language and replays only unfinalized audio.
+//! Captions always carry their own recognizer's language.
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -22,65 +23,29 @@ const KEEP_SECS: usize = 60;
 const MAX_DRAFT_SAMPLES: u64 = (6 * RATE) as u64;
 // WASAPI sometimes stops delivering packets when playback pauses, so ASR never sees the silence.
 const DRAFT_IDLE: Duration = Duration::from_millis(1_250);
-const LID_WINDOW: u64 = (4 * RATE) as u64;
-const LID_INTERVAL: u64 = RATE as u64;
-const LID_MIN_SPEECH: usize = RATE;
-const LID_FRESH_SPEECH: usize = RATE / 3;
+const LID_WINDOW: u64 = (3 * RATE) as u64;
+const LID_INTERVAL: u64 = (RATE / 2) as u64;
+const LID_MIN_SPEECH: usize = RATE / 2;
+const LID_FRESH_SPEECH: usize = RATE / 4;
 const LID_CANDIDATES: [&str; 2] = ["ja", "en"];
 const LID_REPEAT: f32 = 0.60;
-const LID_STRONG: f32 = 0.85;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LangMode {
-    Auto,
-    Ja,
-    En,
-}
-
-impl LangMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            LangMode::Auto => "auto",
-            LangMode::Ja => "ja",
-            LangMode::En => "en",
-        }
-    }
-    pub fn next(self) -> LangMode {
-        match self {
-            LangMode::Auto => LangMode::Ja,
-            LangMode::Ja => LangMode::En,
-            LangMode::En => LangMode::Auto,
-        }
-    }
-    fn forced(self) -> Option<&'static str> {
-        match self {
-            LangMode::Auto => None,
-            LangMode::Ja => Some("ja"),
-            LangMode::En => Some("en"),
-        }
-    }
-}
+const LID_KEEP: f32 = 0.60;
+const LID_STRONG: f32 = 0.82;
 
 pub enum AsrMsg {
-    /// Start listening: create a session in `start_lang` (may be empty → "ja"). `epoch` identifies
-    /// the capture session so a stale `End` can never stop a newer one.
-    Start { beam: usize, mode: LangMode, start_lang: String, epoch: u64 },
+    /// Start listening: create a session in `start_lang` (may be empty → "ja"). Binary ja/en
+    /// detection is always active. `epoch` identifies the capture session so a stale `End` can
+    /// never stop a newer one.
+    Start { beam: usize, start_lang: String, epoch: u64 },
     Audio(Vec<f32>),
-    /// Apply the UI's language choice to an open capture (ignored for a stale epoch).
-    SetLanguage { mode: LangMode, epoch: u64 },
     /// End of an audio stream (stop pressed or capture failed): finish the session and flush its
     /// last words. Ignored when `epoch` is not the running session's.
     End { epoch: u64 },
 }
 
-/// Language a new session opens in: a forced mode wins over the remembered language, and a forced
-/// mode also skips the tinylid probe entirely (see `run`).
-fn open_lang(mode: LangMode, remembered: &str) -> String {
-    match mode.forced() {
-        Some(l) => l.to_string(),
-        None if remembered == "en" => "en".to_string(),
-        None => "ja".to_string(),
-    }
+/// Source language a new session opens in: remembered ja/en only (never a third language).
+fn open_lang(remembered: &str) -> String {
+    if remembered == "en" { "en".to_string() } else { "ja".to_string() }
 }
 
 /// Where a language switch resumes feeding audio: right after the last commit, so audio that is
@@ -242,18 +207,20 @@ impl Lab {
     }
 }
 
-/// Rolling language evidence, on the capture's absolute sample clock. With two languages there
-/// is only one possible alternative to the active language.
+/// Binary ja/en evidence on the capture's absolute sample clock. Only speech since the last
+/// confident decision is classified (`since`), never a rolling window that mixes the old
+/// language with the new utterance. `heard_through` is the end of the newest speech already fed
+/// to the classifier, so silence or repeated packets cannot cast the same votes twice.
 struct LanguageProbe {
     since: u64,
     next_at: u64,
     heard_through: u64,
-    alternate: bool,
+    alternate_votes: u8,
 }
 
 impl LanguageProbe {
     fn new(since: u64) -> Self {
-        Self { since, next_at: since + LID_INTERVAL, heard_through: since, alternate: false }
+        Self { since, next_at: since + LID_INTERVAL, heard_through: since, alternate_votes: 0 }
     }
 
     fn window_start(&mut self, buf_base: u64, total: u64) -> Option<u64> {
@@ -264,10 +231,10 @@ impl LanguageProbe {
         Some(total.saturating_sub(LID_WINDOW).max(buf_base).max(self.since))
     }
 
-    /// An overlapping window must contain new speech, not just a previous turn plus silence.
+    /// Require meaningful speech in the evidence window plus some new speech since the last probe.
     fn fresh_speech(&mut self, from: u64, ranges: &[(usize, usize)]) -> Option<usize> {
         let Some(&(_, end)) = ranges.last() else {
-            self.alternate = false;
+            self.alternate_votes = 0;
             return None;
         };
         let heard = self.heard_through.saturating_sub(from) as usize;
@@ -278,6 +245,29 @@ impl LanguageProbe {
         }
         self.heard_through = from + end as u64;
         Some(count)
+    }
+
+    /// Strictly binary probability: other-language mass is renormalised away between ja and en.
+    fn pick_binary(model: &lid::Model, probs: &[f32]) -> Option<(String, f32)> {
+        let restricted = model.restrict(probs, &LID_CANDIDATES);
+        let mut p_ja = 0.0f32;
+        let mut p_en = 0.0f32;
+        for (lang, &p) in model.languages().iter().zip(&restricted) {
+            if lang == "ja" {
+                p_ja += p;
+            } else if lang == "en" {
+                p_en += p;
+            }
+        }
+        let sum = p_ja + p_en;
+        if sum <= 0.0 || !sum.is_finite() {
+            return None;
+        }
+        if p_ja >= p_en {
+            Some(("ja".into(), p_ja / sum))
+        } else {
+            Some(("en".into(), p_en / sum))
+        }
     }
 
     fn detect(&mut self, model: &lid::Model, buf_base: u64, buf: &[f32]) -> Option<(String, f32, f32)> {
@@ -291,18 +281,30 @@ impl LanguageProbe {
             speech.extend_from_slice(&audio[a..b]);
         }
         let probs = model.predict_parallel(&speech, lid::Mode::Fast);
-        let (lang, p) = model.languages().iter()
-            .zip(model.restrict(&probs, &LID_CANDIDATES))
-            .filter(|(lang, _)| LID_CANDIDATES.contains(&lang.as_str()))
-            .max_by(|a, b| a.1.total_cmp(&b.1))?;
-        Some((lang.clone(), p, count as f32 / RATE as f32))
+        let (lang, p) = Self::pick_binary(model, &probs)?;
+        Some((lang, p, count as f32 / RATE as f32))
     }
 
     fn should_switch(&mut self, active: &str, guess: &str, p: f32) -> bool {
-        let alternate = guess != active && p >= LID_REPEAT;
-        let switch = alternate && (p >= LID_STRONG || self.alternate);
-        self.alternate = alternate;
-        switch
+        if guess == active {
+            self.alternate_votes = 0;
+            // Confident same-language speech settles the evidence window. A later utterance in
+            // the other language must not compete with this one inside the next probe.
+            if p >= LID_KEEP {
+                self.since = self.heard_through;
+            }
+            return false;
+        }
+        if p >= LID_STRONG {
+            self.alternate_votes = 2;
+            return true;
+        }
+        if p >= LID_REPEAT {
+            self.alternate_votes = self.alternate_votes.saturating_add(1);
+            return self.alternate_votes >= 2;
+        }
+        self.alternate_votes = 0;
+        false
     }
 }
 
@@ -417,10 +419,10 @@ fn run(dir: PathBuf, threads: usize, rx: Receiver<AsrMsg>, tx: Sender<BgMsg>) {
         };
         let idle = msg.is_none();
         match msg {
-            Some(AsrMsg::Start { beam: b, mode: m, start_lang, epoch }) => {
+            Some(AsrMsg::Start { beam: b, start_lang, epoch }) => {
                 beam = b.max(1);
                 cur_epoch = epoch;
-                cur_lang = open_lang(m, &start_lang);
+                cur_lang = open_lang(&start_lang);
                 match open_session(&cur_lang, beam) {
                     Ok(s) => {
                         sess = Some(s);
@@ -431,7 +433,7 @@ fn run(dir: PathBuf, threads: usize, rx: Receiver<AsrMsg>, tx: Sender<BgMsg>) {
                         lab.frozen_end = 0;
                         lab.draft_from = None;
                         sess_base = 0;
-                        lang_probe = (m == LangMode::Auto).then(|| LanguageProbe::new(0));
+                        lang_probe = Some(LanguageProbe::new(0));
                         let _ = tx.send(BgMsg::Asr(AsrUi::Lang {
                             lang: cur_lang.clone(),
                             guess: cur_lang.clone(),
@@ -448,43 +450,6 @@ fn run(dir: PathBuf, threads: usize, rx: Receiver<AsrMsg>, tx: Sender<BgMsg>) {
                     Err(e) => {
                         let _ = tx.send(BgMsg::Status(format!("session error: {e}")));
                     }
-                }
-            }
-            Some(AsrMsg::SetLanguage { mode, epoch }) => {
-                let Some(s) = sess.as_mut().filter(|_| epoch == cur_epoch) else { continue };
-                let change = mode.forced().filter(|&lang| lang != cur_lang.as_str());
-                if let Some(lang) = change {
-                    match open_session(lang, beam) {
-                        Ok(next) => {
-                            *s = next;
-                            cur_lang = lang.into();
-                        }
-                        Err(e) => {
-                            let _ = tx.send(BgMsg::Fatal(format!("Language change not applied: {e}")));
-                            continue;
-                        }
-                    }
-                }
-
-                // Returning to Auto needs fresh speech; forcing either language stops probing.
-                lang_probe = (mode == LangMode::Auto).then(|| LanguageProbe::new(lab.total));
-                let _ = tx.send(BgMsg::Asr(AsrUi::Lang {
-                    lang: cur_lang.clone(),
-                    guess: cur_lang.clone(),
-                    p: 0.0,
-                    speech_s: 0.0,
-                    sure: mode != LangMode::Auto,
-                    reset: change.is_some(),
-                }));
-                let active = cur_lang.to_uppercase();
-                let status = if mode == LangMode::Auto {
-                    format!("Language: AUTO · {active} active")
-                } else {
-                    format!("Language: {active} · manual")
-                };
-                let _ = tx.send(BgMsg::Status(status));
-                if change.is_some() {
-                    sess_base = lab.replay_unfinalized(s, &tx, &buf, &cur_lang);
                 }
             }
             Some(AsrMsg::End { epoch }) => {
@@ -535,7 +500,7 @@ fn run(dir: PathBuf, threads: usize, rx: Receiver<AsrMsg>, tx: Sender<BgMsg>) {
                                 let _ = tx.send(BgMsg::Status(format!("Language → {}", cur_lang.to_uppercase())));
                                 sess_base = lab.replay_unfinalized(&mut ns, &tx, &buf, &cur_lang);
                                 *s = ns;
-                                // Only subsequent speech can vote to switch back, not old mixed windows.
+                                // Fresh evidence only: the just-classified speech was replayed.
                                 *probe = LanguageProbe::new(lab.total);
                                 continue;
                             }
@@ -734,55 +699,58 @@ mod tests {
     }
 
     #[test]
-    fn auto_keeps_probing_and_switches_both_ways_after_startup() {
-        let second = RATE as u64;
+    fn binary_probe_uses_fresh_speech_and_ignores_repeated_audio() {
         let mut probe = LanguageProbe::new(0);
-        for at in (1..=90).map(|s| s * second) {
-            let base = at.saturating_sub(KEEP_SECS as u64 * second);
-            let from = probe.window_start(base, at).unwrap();
-            assert_eq!(from, at.saturating_sub(LID_WINDOW));
-            assert!(probe.fresh_speech(from, &[(0, (at - from) as usize)]).is_some());
-            assert!(!probe.should_switch("en", "en", 0.96));
-        }
-        for s in 91..=92 {
-            let at = s * second;
-            let from = probe.window_start(at - KEEP_SECS as u64 * second, at).unwrap();
-            assert!(probe.fresh_speech(from, &[(0, LID_WINDOW as usize)]).is_some());
-            assert_eq!(probe.should_switch("en", "ja", 0.69), s == 92);
-        }
-        probe = LanguageProbe::new(92 * second);
-        assert_eq!(probe.window_start(32 * second, 92 * second), None);
-        assert_eq!(probe.window_start(33 * second, 93 * second), Some(92 * second));
-        assert!(probe.fresh_speech(92 * second, &[(0, RATE)]).is_some());
+        assert_eq!(probe.window_start(0, RATE as u64 / 4), None);
+        let from = probe.window_start(0, RATE as u64 / 2).unwrap();
+        assert_eq!(from, 0);
+        assert!(probe.fresh_speech(from, &[(0, RATE / 2)]).is_some());
+        // same speech with only VAD padding is not new evidence
+        assert_eq!(probe.fresh_speech(from, &[(0, RATE / 2 + RATE / 8)]), None);
+        // silence clears any pending alternate vote
+        assert_eq!(probe.fresh_speech(from, &[]), None);
+        // a new utterance in the window provides enough fresh speech
+        assert!(probe.fresh_speech(from, &[(RATE / 2, RATE)]).is_some());
+    }
+
+    #[test]
+    fn confident_same_language_resets_the_evidence_window() {
+        let mut probe = LanguageProbe::new(0);
+        probe.heard_through = RATE as u64;
+        assert!(!probe.should_switch("en", "ja", 0.64));
+        probe.heard_through = 2 * RATE as u64;
+        assert!(!probe.should_switch("en", "en", 0.90));
+        assert_eq!(probe.since, 2 * RATE as u64);
+        assert_eq!(probe.alternate_votes, 0);
+        // weak same-language evidence does not throw away accumulated fresh speech
+        let mut probe = LanguageProbe::new(0);
+        probe.heard_through = RATE as u64;
+        assert!(!probe.should_switch("en", "en", 0.55));
+        assert_eq!(probe.since, 0);
+    }
+
+    #[test]
+    fn one_strong_or_two_moderate_alternate_votes_switch() {
+        let mut probe = LanguageProbe::new(0);
+        assert!(!probe.should_switch("en", "ja", 0.59));
+        assert!(!probe.should_switch("en", "ja", 0.65));
+        assert!(probe.should_switch("en", "ja", 0.66));
+        // active evidence clears the vote streak
+        assert!(!probe.should_switch("en", "en", 0.95));
+        assert!(!probe.should_switch("en", "ja", 0.65));
+        assert!(probe.should_switch("en", "ja", 0.65));
+        // one decisive alternate verdict is enough
+        let mut probe = LanguageProbe::new(0);
         assert!(probe.should_switch("ja", "en", 0.91));
     }
 
+    /// Start language is never a third language.
     #[test]
-    fn a_hedge_or_stale_speech_cannot_confirm_a_switch() {
-        let mut probe = LanguageProbe::new(0);
-        assert_eq!(probe.fresh_speech(0, &[(0, RATE / 2)]), None);
-        assert!(probe.fresh_speech(0, &[(0, RATE)]).is_some());
-        assert!(!probe.should_switch("en", "ja", 0.69));
-        // A little extra VAD padding, but still the same past speech.
-        assert_eq!(probe.fresh_speech(0, &[(0, RATE + RATE / 5)]), None);
-        assert_eq!(probe.fresh_speech(LID_WINDOW, &[]), None);
-        // Silence cleared the previous vote; a moderate guess alone still does not flip.
-        assert!(probe.fresh_speech(LID_WINDOW, &[(0, RATE)]).is_some());
-        assert!(!probe.should_switch("en", "ja", 0.69));
-        assert!(!probe.should_switch("en", "ja", 0.48));
-        assert!(!probe.should_switch("en", "ja", 0.69));
-    }
-
-    /// Forced ja/en picks the language at once and skips the probe; auto keeps the remembered one.
-    #[test]
-    fn forced_mode_bypasses_the_probe() {
-        assert_eq!(open_lang(LangMode::Ja, "en"), "ja");
-        assert_eq!(open_lang(LangMode::En, "ja"), "en");
-        assert_eq!(open_lang(LangMode::Auto, "en"), "en");
-        assert_eq!(open_lang(LangMode::Auto, ""), "ja");
-        assert_eq!(LangMode::Ja.forced(), Some("ja"));
-        assert_eq!(LangMode::En.forced(), Some("en"));
-        assert_eq!(LangMode::Auto.forced(), None);
+    fn start_language_is_only_ja_or_en() {
+        assert_eq!(open_lang("en"), "en");
+        assert_eq!(open_lang("ja"), "ja");
+        assert_eq!(open_lang(""), "ja");
+        assert_eq!(open_lang("fr"), "ja");
     }
 
     /// Deterministic feed through the worker's own routing into the App (not hand-built UI events):

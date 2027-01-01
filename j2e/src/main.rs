@@ -1,12 +1,15 @@
-//! J2E — live Japanese → English captions from Windows system audio (WASAPI loopback).
+//! J2E — live Japanese ↔ English captions from Windows system audio (WASAPI loopback).
 //!
-//! Pipeline: WASAPI loopback → 16 kHz mono f32 → tinyasr streaming session (ja / en, auto language
-//! ID via tinylid: a confident verdict switches language and replays only unfrozen audio, a hedged
-//! one is just a hint) → committed sentences → ZeroPoint-MT ja→en (ONNX Runtime, int8, beam 4) →
-//! TUI (ratatui, Chromophore palette). History lives in SQLite under %LOCALAPPDATA%\J2E.
+//! Pipeline: WASAPI loopback → 16 kHz mono f32 → tinyasr streaming session (ja / en, binary
+//! language detection constrained to ja/en on fresh speech; a confirmed switch replays only
+//! unfrozen audio) → committed sentences → ZeroPoint-MT pair (ja→en / en→ja, int8 ONNX, beam 4)
+//! → TUI (ratatui, Chromophore palette). History lives in SQLite under %LOCALAPPDATA%\J2E.
 //!
-//! Every caption event carries the language of the recognizer session it came out of, so a line's
-//! language (and whether it gets translated) never depends on the language probe's latest guess.
+//! Modes: JA→EN (JA translated, EN passthrough) and EN→JA (EN translated, JA passthrough). Both modes
+//! route each utterance by binary source language; the mode only chooses which direction is
+//! translated. Every caption event carries the language of the recognizer session it came out of,
+//! so a line's language (and whether it gets translated) never depends on the language probe's
+//! latest guess.
 mod asr;
 mod audio;
 mod bundle;
@@ -22,7 +25,7 @@ use ratatui::crossterm::event::{
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
-use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
 
@@ -69,19 +72,78 @@ pub struct WordOut {
 pub enum Tab {
     Live,
     History,
-    Devices,
     Settings,
 }
 
-pub const TAB_LABELS: [&str; 4] = ["Live", "History", "Devices", "Settings"];
-pub const TAB_LABELS_SHORT: [&str; 4] = ["Live", "Hist", "Dev", "Set"];
+pub const TAB_LABELS: [&str; 3] = ["Live", "History", "Settings"];
+pub const TAB_LABELS_SHORT: [&str; 3] = ["Live", "Hist", "Set"];
+/// Number of rows rendered in the combined Settings tab (settings + read-only info); keyboard
+/// selection is bounded so j/k never walks off the list.
+pub const SETTINGS_ROWS: usize = 9;
+
+/// Which translation mode the transcript uses. Both modes recognize English and Japanese
+/// utterance-by-utterance; the mode selects the translation direction and what passes through.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OutputMode {
+    /// Japanese speech → English; English speech passes through as English.
+    JaEn,
+    /// English speech → Japanese; Japanese speech passes through as Japanese.
+    EnJa,
+}
+
+impl OutputMode {
+    /// Persisted setting value.
+    pub fn label(self) -> &'static str {
+        match self {
+            OutputMode::JaEn => "ja-en",
+            OutputMode::EnJa => "en-ja",
+        }
+    }
+    /// Display name used in the header, footer, settings and hints.
+    pub fn title(self) -> &'static str {
+        match self {
+            OutputMode::JaEn => "JA→EN",
+            OutputMode::EnJa => "EN→JA",
+        }
+    }
+    pub fn short(self) -> &'static str {
+        self.title()
+    }
+    /// Language code of the output text.
+    pub fn target(self) -> &'static str {
+        match self {
+            OutputMode::JaEn => "EN",
+            OutputMode::EnJa => "JA",
+        }
+    }
+    /// Model to load at startup: the direction this mode translates.
+    pub fn primary_dir(self) -> mt::Dir {
+        match self {
+            OutputMode::JaEn => mt::Dir::JaEn,
+            OutputMode::EnJa => mt::Dir::EnJa,
+        }
+    }
+    pub fn next(self) -> OutputMode {
+        match self {
+            OutputMode::JaEn => OutputMode::EnJa,
+            OutputMode::EnJa => OutputMode::JaEn,
+        }
+    }
+    /// Translation direction needed for a source language, or `None` when it already matches output.
+    pub fn dir_for(self, src: &str) -> Option<mt::Dir> {
+        match (self, src) {
+            (OutputMode::JaEn, "ja") => Some(mt::Dir::JaEn),
+            (OutputMode::EnJa, "en") => Some(mt::Dir::EnJa),
+            _ => None,
+        }
+    }
+}
 
 impl Tab {
     pub fn from_idx(i: usize) -> Tab {
         match i {
             0 => Tab::Live,
             1 => Tab::History,
-            2 => Tab::Devices,
             _ => Tab::Settings,
         }
     }
@@ -115,7 +177,7 @@ pub enum StatusKind {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LineState {
-    /// English pass-through (no translation needed).
+    /// Source-language pass-through (no translation needed in the active output mode).
     Source,
     Translating,
     Done,
@@ -181,7 +243,7 @@ pub struct App {
     pub level: f32,
     level_smooth: f32,
     pub trans_on: bool,
-    pub lang_mode: asr::LangMode,
+    pub out_mode: OutputMode,
     pub beam: usize,
     pub threads: usize,
     pub history: Vec<store::HistRow>,
@@ -254,18 +316,18 @@ impl App {
         let store = store::Store::open(&data.join("state.db")).ok();
 
         let mut trans_on = true;
-        let mut lang_mode = asr::LangMode::Auto;
+        let mut out_mode = OutputMode::JaEn;
         let mut beam = 4usize;
         let mut last_lang = "ja".to_string();
         if let Some(st) = &store {
             if st.get_setting("translate").as_deref() == Some("off") {
                 trans_on = false;
             }
-            if let Some(v) = st.get_setting("lang_mode") {
-                lang_mode = match v.as_str() {
-                    "ja" => asr::LangMode::Ja,
-                    "en" => asr::LangMode::En,
-                    _ => asr::LangMode::Auto,
+            if let Some(v) = st.get_setting("output_mode") {
+                out_mode = match v.as_str() {
+                    // accept the pre-rename values too ("en" = English output = JA→EN)
+                    "en-ja" | "ja" => OutputMode::EnJa,
+                    _ => OutputMode::JaEn,
                 };
             }
             if let Some(v) = st.get_setting("beam").and_then(|s| s.parse::<usize>().ok()) {
@@ -284,13 +346,14 @@ impl App {
         let (mt, mt_rx) = mt::mt_channel();
 
         asr::spawn(models.clone(), threads, asr_rx, bg_tx.clone());
-        let mt_dir = models.join("zeropoint-mt-ja-en-0.06b");
+        let mt_models = models.clone();
         let dll = find_ort_dll(&bin);
         let mt_tx_bg = bg_tx.clone();
+        let initial_mt = out_mode.primary_dir();
         std::thread::Builder::new()
             .name("j2e-mt".into())
             .stack_size(8 << 20)
-            .spawn(move || mt::worker(mt_dir, dll, threads.min(4) as i32, mt_rx, mt_tx_bg))
+            .spawn(move || mt::worker(mt_models, dll, threads.min(4) as i32, initial_mt, mt_rx, mt_tx_bg))
             .expect("spawn mt thread");
 
         App {
@@ -315,7 +378,7 @@ impl App {
             level: 0.0,
             level_smooth: 0.0,
             trans_on,
-            lang_mode,
+            out_mode,
             beam,
             threads,
             history: Vec::new(),
@@ -610,7 +673,7 @@ impl App {
                 // every *actual* draft change retires the preview of the old text at once — even
                 // when the throttle lets no new request out now — so a reply for text A can
                 // never be drawn under text B
-                if live.trim_start_matches('…') != self.live_text() {
+                if live.trim_start_matches('…') != self.live_text() || lang != self.live_lang {
                     self.live_en.clear();
                     self.live_err = false;
                     self.live_sent.clear();
@@ -728,37 +791,29 @@ impl App {
                 let mut rows: Vec<ratatui::text::Line<'static>> = Vec::new();
                 let mut prev_speaker: Option<usize> = None;
                 for l in &self.lines[cut..] {
-                    if let Some(p) = prev_speaker {
-                        if p != l.speaker {
-                            rows.push(ratatui::text::Line::from(""));
-                        }
+                    if l.speaker > 0 && prev_speaker != Some(l.speaker) {
+                        rows.push(speaker_header(l.speaker));
                     }
                     prev_speaker = Some(l.speaker);
-                    // who spoke + which language: identity stays on every row in both layouts
-                    let mut tags: Vec<ratatui::text::Span<'static>> = Vec::new();
-                    if l.speaker > 0 {
-                        tags.push(ratatui::text::Span::styled(
-                            format!("{} ", speaker::speaker_name(l.speaker)),
-                            theme::speaker(l.speaker),
-                        ));
-                    }
-                    tags.push(ratatui::text::Span::styled(
+                    // Per-line source language stays fixed-width; the speaker name is a full-width
+                    // header above its block so the spoken and output columns share one left edge.
+                    let bar = theme::speaker_bar(l.speaker);
+                    let lang = ratatui::text::Span::styled(
                         format!("{} ", l.lang.to_uppercase()),
                         theme::dim(),
-                    ));
+                    );
                     if rw == 0 {
-                        // narrow: the English gets the whole window; the source is the fallback
-                        let mut spans = tags;
+                        // narrow: the output gets the whole window; the source is the fallback
+                        let mut spans = vec![lang];
                         spans.extend(narrow_body(l, sv));
-                        push_one_col(&mut rows, spans, lw);
+                        push_one_col_gutter(&mut rows, bar, spans, lw);
                         continue;
                     }
-                    let mut left = tags;
+                    let mut left = vec![lang];
                     left.push(ratatui::text::Span::styled(l.src.clone(), theme::text()));
                     if l.state == LineState::Source {
-                        // English pass-through has no translation to pair with: the source is the
-                        // whole content, so it takes the whole width instead of half the window
-                        push_one_col(&mut rows, left, lw + 3 + rw);
+                        // pass-through has no translation to pair with: it owns the whole row
+                        push_one_col_gutter(&mut rows, bar, left, lw + 3 + rw);
                         continue;
                     }
                     let right: Vec<ratatui::text::Span<'static>> = match l.state {
@@ -777,7 +832,7 @@ impl App {
                             vec![ratatui::text::Span::styled(l.en.clone(), theme::dim())]
                         }
                     };
-                    push_two_col(&mut rows, left, right, lw, rw);
+                    push_two_col_gutter(&mut rows, bar, left, right, lw, rw);
                 }
                 c.rows = rows;
                 c.lw = lw;
@@ -811,11 +866,12 @@ impl App {
     /// Called on every re-decode *and* on every tick, so a draft that simply stayed unchanged gets
     /// its preview once the window has passed, without waiting for another ASR update.
     fn pump_preview(&mut self) {
-        if !self.trans_on || self.mt_down || self.live_pending || self.live_lang != "ja" {
+        if !self.trans_on || self.mt_down || self.live_pending {
             return;
         }
+        let Some(dir) = self.out_mode.dir_for(&self.live_lang) else { return };
         let text = self.live_text().to_string();
-        if text.is_empty() || text == self.live_sent || self.live_at.elapsed() < LIVE_THROTTLE {
+        if text.is_empty() || text == self.live_sent || self.live_lang.is_empty() || self.live_at.elapsed() < LIVE_THROTTLE {
             return;
         }
         self.live_rev = self.live_rev.wrapping_add(1);
@@ -828,6 +884,7 @@ impl App {
             epoch: self.epoch,
             text,
             beam: 1,
+            dir,
         };
         if !self.mt_send(req) {
             self.live_pending = false;
@@ -857,8 +914,9 @@ impl App {
         self.next_id += 1;
         let lang = if lang.is_empty() { "ja".to_string() } else { lang };
         let p = self.cur_p;
-        let is_ja = lang == "ja";
-        let (en, state) = if !is_ja {
+        let dir = self.out_mode.dir_for(&lang);
+        let (en, state) = if dir.is_none() {
+            // already in the output language: passthrough line, no translation needed
             (text.clone(), LineState::Source)
         } else if self.trans_on {
             if self.mt_down {
@@ -882,8 +940,11 @@ impl App {
             None => None,
         };
         self.lines.push(Line { id, db_id, lang, p, speaker, src: text.clone(), en, t0, state });
-        if is_ja && self.trans_on && !self.mt_down {
-            let req = mt::MtReq::Translate { id, rev: 0, epoch: self.epoch, text, beam: self.beam };
+        if let Some(dir) = dir
+            && self.trans_on
+            && !self.mt_down
+        {
+            let req = mt::MtReq::Translate { id, rev: 0, epoch: self.epoch, text, beam: self.beam, dir };
             self.mt_send(req);
         }
         if !self.follow {
@@ -892,24 +953,23 @@ impl App {
         }
     }
 
-    fn cycle_language_mode(&mut self) {
-        let mode = self.lang_mode.next();
-        let label = mode.label().to_uppercase();
-        if self.listening && !self.stopping {
-            if let Err(err) = self.asr_tx.try_send(asr::AsrMsg::SetLanguage { mode, epoch: self.epoch }) {
-                let msg = match err {
-                    TrySendError::Full(_) => "Language unchanged — ASR is behind; try again",
-                    TrySendError::Disconnected(_) => "Language unchanged — ASR worker is unavailable",
-                };
-                self.flash(msg, StatusKind::Warn);
-                return;
-            }
-            self.flash(format!("Applying language mode: {label}…"), StatusKind::Info);
-        } else {
-            self.flash(format!("Next capture language mode: {label}"), StatusKind::Info);
-        }
-        self.lang_mode = mode;
-        self.save_setting("lang_mode", mode.label());
+    fn cycle_output_mode(&mut self) {
+        let mode = self.out_mode.next();
+        self.out_mode = mode;
+        self.save_setting("output_mode", mode.label());
+        // the draft's speculative translation was for the old direction: retire it and let the
+        // next tick ask in the new direction (settled lines are never rewritten)
+        self.live_en.clear();
+        self.live_err = false;
+        self.live_sent.clear();
+        self.live_pending = false;
+        self.live_rev = self.live_rev.wrapping_add(1);
+        self.pump_preview();
+        let msg = match mode {
+            OutputMode::JaEn => "Mode JA→EN · JA translated, EN passthrough",
+            OutputMode::EnJa => "Mode EN→JA · EN translated, JA passthrough",
+        };
+        self.flash(msg, StatusKind::Info);
     }
 
     fn toggle_listen(&mut self) {
@@ -922,15 +982,10 @@ impl App {
             return;
         }
         let epoch = self.epoch + 1;
-        // the language the recognizer will actually open in: a forced mode wins over the
-        // remembered one, and a forced mode skips tinylid's probe altogether
-        let start_lang = match self.lang_mode {
-            asr::LangMode::Auto => self.last_lang.clone(),
-            m => m.label().to_string(),
-        };
+        // Both output modes run binary ja/en detection; open in the last source language.
+        let start_lang = self.last_lang.clone();
         let start = asr::AsrMsg::Start {
             beam: self.beam,
-            mode: self.lang_mode,
             start_lang: start_lang.clone(),
             epoch,
         };
@@ -1178,8 +1233,10 @@ fn wrap_cells(
         }
         let gap = &cells[word_end..i];
         let ww = cells_width(word);
-        // a word that does not fit moves to the next row whole (never splitting at a space)
-        if used > 0 && used + ww > width {
+        // a Latin word that fits on a row of its own moves there whole; a CJK/no-space run can
+        // break at any character, and an oversized token fills the current row before hard-breaking
+        let breakable = word.iter().any(|c| c.0.width().unwrap_or(1) > 1);
+        if used > 0 && used + ww > width && ww <= width && !breakable {
             out.push(std::mem::take(&mut cur));
             used = 0;
         }
@@ -1226,7 +1283,23 @@ fn push_cells(line: &mut Vec<ratatui::text::Span<'static>>, cells: &[(char, rata
     }
 }
 
-/// One full-width column: the narrow Live layout, and English pass-through lines in the wide one.
+/// Group header above one speaker's block: a coloured bar + filled name badge.
+fn speaker_header(id: usize) -> ratatui::text::Line<'static> {
+    use ratatui::text::Span;
+    let mut spans = vec![Span::styled("▌ ", theme::speaker_bar(id))];
+    if id > 0 {
+        spans.push(Span::styled(
+            format!(" {} ", speaker::speaker_name(id)),
+            theme::speaker_badge(id),
+        ));
+    } else {
+        spans.push(Span::styled(" speaker unknown ", theme::dim()));
+    }
+    ratatui::text::Line::from(spans)
+}
+
+/// One full-width column with a coloured speaker gutter (no gutter for legacy tests/callers).
+#[allow(dead_code)]
 fn push_one_col(
     out: &mut Vec<ratatui::text::Line<'static>>,
     spans: Vec<ratatui::text::Span<'static>>,
@@ -1239,22 +1312,41 @@ fn push_one_col(
     }
 }
 
-/// Two-column message: left cell (source) and right cell (English), aligned with equal block height.
-fn push_two_col(
+fn push_one_col_gutter(
     out: &mut Vec<ratatui::text::Line<'static>>,
+    bar: ratatui::style::Style,
+    spans: Vec<ratatui::text::Span<'static>>,
+    width: usize,
+) {
+    let inner = width.saturating_sub(2).max(1);
+    for cells in wrap_cells(spans, inner) {
+        let mut row: Vec<ratatui::text::Span<'static>> =
+            vec![ratatui::text::Span::styled("▌ ", bar)];
+        push_cells(&mut row, &cells);
+        out.push(ratatui::text::Line::from(row));
+    }
+}
+
+/// Two-column message with a coloured speaker gutter: left source and right output share the
+/// same column tracks on every row, regardless of speaker-name length.
+fn push_two_col_gutter(
+    out: &mut Vec<ratatui::text::Line<'static>>,
+    bar: ratatui::style::Style,
     left: Vec<ratatui::text::Span<'static>>,
     right: Vec<ratatui::text::Span<'static>>,
     lw: usize,
     rw: usize,
 ) {
-    let lc = wrap_cells(left, lw);
+    let inner = lw.saturating_sub(2).max(1);
+    let lc = wrap_cells(left, inner);
     let rc = if right.is_empty() { Vec::new() } else { wrap_cells(right, rw) };
     let n = lc.len().max(rc.len()).max(1);
     for i in 0..n {
-        let mut row: Vec<ratatui::text::Span<'static>> = Vec::new();
+        let mut row: Vec<ratatui::text::Span<'static>> =
+            vec![ratatui::text::Span::styled("▌ ", bar)];
         let l = lc.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
         push_cells(&mut row, l);
-        let pad = lw.saturating_sub(cells_width(l));
+        let pad = inner.saturating_sub(cells_width(l));
         if pad > 0 {
             row.push(ratatui::text::Span::styled(" ".repeat(pad), theme::base()));
         }
@@ -1429,18 +1521,18 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         }
         KeyCode::Char('?') => app.show_help = true,
         KeyCode::Tab => {
-            app.tab = Tab::from_idx((app.tab as usize + 1) % 4);
+            app.tab = Tab::from_idx((app.tab as usize + 1) % TAB_LABELS.len());
             if app.tab == Tab::History {
                 app.load_history();
             }
         }
         KeyCode::BackTab => {
-            app.tab = Tab::from_idx((app.tab as usize + 3) % 4);
+            app.tab = Tab::from_idx((app.tab as usize + 2) % TAB_LABELS.len());
             if app.tab == Tab::History {
                 app.load_history();
             }
         }
-        KeyCode::Char(c @ '1'..='4') => {
+        KeyCode::Char(c @ '1'..='3') => {
             app.tab = Tab::from_idx(c as usize - '1' as usize);
             if app.tab == Tab::History {
                 app.load_history();
@@ -1451,12 +1543,21 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             app.trans_on = !app.trans_on;
             let v = if app.trans_on { "on" } else { "off" };
             app.save_setting("translate", v);
+            app.live_en.clear();
+            app.live_err = false;
+            app.live_sent.clear();
+            app.live_pending = false;
+            app.live_rev = app.live_rev.wrapping_add(1);
+            app.pump_preview();
             app.flash(
-                format!("Translation {}", if app.trans_on { "ON" } else { "OFF" }),
+                match app.trans_on {
+                    true => "Translation ON (direction follows mode)",
+                    false => "Translation OFF (press t to translate again)",
+                },
                 StatusKind::Info,
             );
         }
-        KeyCode::Char('l') => app.cycle_language_mode(),
+        KeyCode::Char('l') => app.cycle_output_mode(),
         KeyCode::Char('b') => {
             app.beam = if app.beam == 4 { 1 } else { 4 };
             app.save_setting("beam", &app.beam.to_string());
@@ -1468,7 +1569,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 if app.src_view {
                     "Source view ON — narrow Live shows the spoken text"
                 } else {
-                    "Source view OFF — narrow Live shows the English"
+                    "Source view OFF — narrow Live shows the output"
                 },
                 StatusKind::Info,
             );
@@ -1509,14 +1610,12 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                     app.hist_sel = (app.hist_sel + 1).min(app.history.len() - 1);
                 }
             }
-            Tab::Settings => app.settings_sel = (app.settings_sel + 1).min(2),
-            Tab::Devices => {}
+            Tab::Settings => app.settings_sel = (app.settings_sel + 1).min(SETTINGS_ROWS - 1),
         },
         KeyCode::Char('k') | KeyCode::Up => match app.tab {
             Tab::Live => app.scroll_rows(-1),
             Tab::History => app.hist_sel = app.hist_sel.saturating_sub(1),
             Tab::Settings => app.settings_sel = app.settings_sel.saturating_sub(1),
-            Tab::Devices => {}
         },
         KeyCode::PageDown => match app.tab {
             Tab::Live => {
@@ -1565,7 +1664,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             }
         }
         KeyCode::Char('r') => {
-            if app.tab == Tab::Devices {
+            if app.tab == Tab::Settings {
                 app.flash("Using WASAPI loopback on the default output endpoint", StatusKind::Info);
             }
         }
@@ -1580,10 +1679,16 @@ fn cycle_setting(app: &mut App, idx: usize) {
             app.trans_on = !app.trans_on;
             let v = if app.trans_on { "on" } else { "off" };
             app.save_setting("translate", v);
-            app.flash(format!("Translation {v}"), StatusKind::Info);
+            app.live_en.clear();
+            app.live_err = false;
+            app.live_sent.clear();
+            app.live_pending = false;
+            app.live_rev = app.live_rev.wrapping_add(1);
+            app.pump_preview();
+            app.flash(format!("Translation {v} (direction follows mode)"), StatusKind::Info);
         }
-        1 => app.cycle_language_mode(),
-        2 => {
+        1 => app.cycle_output_mode(),
+        3 => {
             app.beam = if app.beam == 4 { 1 } else { 4 };
             app.save_setting("beam", &app.beam.to_string());
             app.flash(format!("Beam {}", app.beam), StatusKind::Info);
@@ -1836,13 +1941,13 @@ fn main() {
         Some("spk") => cmd_spk(&args[1..]),
         Some("-h") | Some("--help") | Some("help") => {
             println!(
-                "j2e — live Japanese → English captions from Windows audio (loopback)\n\n\
+                "j2e — live Japanese ↔ English captions and translation from Windows audio (loopback)\n\n\
                  USAGE:\n  \
                  j2e                 open the TUI\n  \
-                 j2e mt <ja text>    translate one sentence (MT self-test)\n  \
-                 j2e tok <ja text>   print source token ids (tokenizer self-test)\n  \
+                 j2e mt [ja|en] <text>  translate one sentence (default ja→en; en→ja with `en`)\n  \
+                 j2e tok [ja|en] <text>  print source token ids (tokenizer self-test)\n  \
                  j2e listen-file <wav> [ja|en]  run LID→ASR→MT over a 16 kHz mono WAV\n  \
-                 j2e listen <secs> [ja|en]  timed live loopback smoke test\n  \
+                 j2e listen <secs> [ja-en|en-ja]  timed live loopback smoke test (mode)\n  \
                  j2e vol [0-100] [mute|unmute]  endpoint volume diagnostics\n  \
                  j2e --help          this text\n\n\
                  Data: %LOCALAPPDATA%\\J2E\\ (models, bin, exports, state.db)"
@@ -1926,11 +2031,10 @@ fn cmd_vol(args: &[String]) -> Result<(), String> {
 /// Smoke test of the live path without the TUI: loopback → ASR worker → MT, printed to stdout.
 fn cmd_listen_cli(args: &[String]) -> Result<(), String> {
     let secs: u64 = args.first().and_then(|s| s.parse().ok()).unwrap_or(10);
-    let mode = match args.get(1).map(String::as_str) {
-        None | Some("auto") => asr::LangMode::Auto,
-        Some("ja") => asr::LangMode::Ja,
-        Some("en") => asr::LangMode::En,
-        _ => return Err("listen <secs> [ja|en]".into()),
+    let out_mode = match args.get(1).map(String::as_str) {
+        None | Some("ja-en") | Some("en") => OutputMode::JaEn,
+        Some("en-ja") | Some("ja") => OutputMode::EnJa,
+        _ => return Err("listen <secs> [ja-en|en-ja]".into()),
     };
     let dir = models_dir();
     let (bg_tx, bg_rx) = channel::<BgMsg>();
@@ -1938,11 +2042,11 @@ fn cmd_listen_cli(args: &[String]) -> Result<(), String> {
     let (mt, mt_rx) = mt::mt_channel();
     asr::spawn(dir.clone(), 8, asr_rx, bg_tx.clone());
     let mt_tx_bg = bg_tx.clone();
-    let mt_dir = dir.join("zeropoint-mt-ja-en-0.06b");
+    let mt_models = dir.clone();
     let dll = find_ort_dll(&data_dir().join("bin"));
-    std::thread::spawn(move || mt::worker(mt_dir, dll, 4, mt_rx, mt_tx_bg));
+    std::thread::spawn(move || mt::worker(mt_models, dll, 4, out_mode.primary_dir(), mt_rx, mt_tx_bg));
     let epoch = 1;
-    let start = asr::AsrMsg::Start { beam: 4, mode, start_lang: "ja".into(), epoch };
+    let start = asr::AsrMsg::Start { beam: 4, start_lang: "ja".into(), epoch };
     let (mut cap, desc) = audio::start_loopback(asr_tx, bg_tx, start).map_err(|e| match e {
         audio::StartError::NotQueued(m) | audio::StartError::Device(m) => m,
     })?;
@@ -1994,18 +2098,22 @@ fn cmd_listen_cli(args: &[String]) -> Result<(), String> {
                 let from = words.first().map_or(0.0, |w| w.start);
                 let to = words.last().map_or(0.0, |w| w.end);
                 println!("[{:.2}s commit #{commits} {lang} {from:.2}–{to:.2}s{}] {text}", elapsed(), spk_tag(speaker));
-                if lang == "ja" && mt_available {
-                    match mt.send(mt::MtReq::Translate { id: commits, rev: 0, epoch, text, beam: 4 }) {
+                if let Some(dir) = out_mode.dir_for(&lang)
+                    && mt_available
+                {
+                    match mt.send(mt::MtReq::Translate { id: commits, rev: 0, epoch, text, beam: 4, dir }) {
                         Ok(None) => pending_mt += 1,
                         Ok(Some(req)) => println!("[MT skipped #{}: backlog]", req.id()),
                         Err(()) => mt_available = false,
                     }
+                } else if out_mode.dir_for(&lang).is_none() {
+                    println!("[{} passthrough #{commits}]", out_mode.title());
                 }
             }
             Ok(BgMsg::Translation { id, result, ms, .. }) => {
                 pending_mt -= 1;
                 match result {
-                    Ok(en) => println!("[{:.2}s English #{id}, {ms} ms] {en}", elapsed()),
+                    Ok(en) => println!("[{:.2}s {} #{id}, {ms} ms] {en}", elapsed(), out_mode.title()),
                     Err(e) => println!("[MT #{id} error: {e}]"),
                 }
             }
@@ -2039,20 +2147,33 @@ fn cmd_listen_cli(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_mt(args: &[String]) -> Result<(), String> {
-    let text = args.join(" ");
-    let dir = models_dir().join("zeropoint-mt-ja-en-0.06b");
+    let (dir, rest): (mt::Dir, &[String]) = match args.first().map(String::as_str) {
+        Some("en") => (mt::Dir::EnJa, &args[1..]),
+        Some("ja") => (mt::Dir::JaEn, &args[1..]),
+        _ => (mt::Dir::JaEn, args),
+    };
+    let text = rest.join(" ");
+    let model = match dir {
+        mt::Dir::JaEn => "zeropoint-mt-ja-en-0.06b",
+        mt::Dir::EnJa => "zeropoint-mt-en-ja-0.06b",
+    };
+    let path = models_dir().join(model);
     let dll = find_ort_dll(&data_dir().join("bin"));
-    let mt = mt::Mt::load(&dir, &dll, 4)?;
+    let mt = mt::Mt::load(&path, &dll, 4)?;
     let t0 = Instant::now();
-    let en = mt.translate(&text, 4)?;
-    println!("{en}\n[{} ms]", t0.elapsed().as_millis());
+    let out = mt.translate(&text, 4)?;
+    println!("[{}] {out}\n[{} ms]", dir.name(), t0.elapsed().as_millis());
     Ok(())
 }
 
 fn cmd_tok(args: &[String]) -> Result<(), String> {
-    let text = args.join(" ");
-    let dir = models_dir().join("zeropoint-mt-ja-en-0.06b");
-    let tok = mt::Tok::load(&dir.join("tokenizer_src.json"))?;
+    let (dir, rest): (&str, &[String]) = match args.first().map(String::as_str) {
+        Some("en") => ("zeropoint-mt-en-ja-0.06b", &args[1..]),
+        _ => ("zeropoint-mt-ja-en-0.06b", args),
+    };
+    let text = rest.join(" ");
+    let path = models_dir().join(dir);
+    let tok = mt::Tok::load(&path.join("tokenizer_src.json"))?;
     let ids = tok.encode(&text, 384, 3);
     println!("{}", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
     Ok(())
@@ -2219,40 +2340,90 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     #[test]
-    fn live_language_controls_send_worker_requests() {
-        use asr::{AsrMsg, LangMode};
-
+    fn output_mode_toggles_between_english_and_japanese() {
         let (mut app, _mt) = App::new_test();
-        let (tx, rx) = sync_channel(1);
+        let (tx, _rx) = sync_channel(1);
         app.asr_tx = tx;
         app.listening = true;
         app.epoch = 7;
-        app.cur_lang = "en".into();
+        app.cur_lang = "ja".into();
 
         let key = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE);
         handle_key(&mut app, key);
-        assert_eq!(app.lang_mode, LangMode::Ja);
-        assert_eq!(app.cur_lang, "en", "badge waits for the real recognizer");
+        assert_eq!(app.out_mode, OutputMode::EnJa);
+        assert!(app.status.contains("EN→JA"));
+        assert!(app.listening, "output mode changes never stop capture");
         handle_key(&mut app, key);
-        assert_eq!(app.lang_mode, LangMode::Ja, "a full queue must not claim EN was applied");
-        assert!(app.status.contains("Language unchanged"));
-        assert!(matches!(rx.try_recv(), Ok(AsrMsg::SetLanguage { mode: LangMode::Ja, epoch: 7 })));
+        assert_eq!(app.out_mode, OutputMode::JaEn);
+        assert!(app.status.contains("JA→EN"));
 
+        // Settings row 1 is the same two-state control and is clickable.
         app.tab = Tab::Settings;
         assert_eq!(app.settings_sel, 0);
         snap(&app, 100, 24);
         let hit = app.hit_regions.borrow().iter().find(|h| h.target == HitTarget::Setting(1))
-            .copied().expect("the language row should be clickable when not selected");
+            .copied().expect("the output mode row should be clickable when not selected");
         handle_mouse(&mut app, MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: hit.x,
             row: hit.y,
             modifiers: KeyModifiers::NONE,
         });
-        assert!(matches!(rx.try_recv(), Ok(AsrMsg::SetLanguage { mode: LangMode::En, epoch: 7 })));
-        handle_key(&mut app, key);
-        assert!(matches!(rx.try_recv(), Ok(AsrMsg::SetLanguage { mode: LangMode::Auto, epoch: 7 })));
-        assert!(app.listening, "mode changes never stop capture");
+        assert_eq!(app.out_mode, OutputMode::EnJa);
+    }
+
+    /// Japanese output: JA passes through untouched, EN is translated by the en→ja model, and
+    /// the live preview follows the draft's own language.
+    #[test]
+    fn japanese_output_mode_translates_only_english_and_previews_english_drafts() {
+        let (mut app, mt_rx) = App::new_test();
+        app.out_mode = OutputMode::EnJa;
+        app.trans_on = true;
+        app.listening = true;
+        app.cur_lang = "en".into();
+        app.live_at = Instant::now() - Duration::from_secs(1);
+        let w = |t: &str| WordOut { text: t.into(), join: true, start: 0.0, end: 0.5 };
+
+        app.on_asr(AsrUi::Commit {
+            words: vec![w("これは日本語です。")],
+            speaker: 1,
+            lang: "ja".into(),
+        });
+        assert_eq!(app.lines[0].state, LineState::Source, "Japanese passes through in JA output mode");
+        assert!(mt_rx.try_recv().is_err(), "a Japanese line needs no translation");
+
+        app.on_asr(AsrUi::Commit {
+            words: vec![w("This is English.")],
+            speaker: 1,
+            lang: "en".into(),
+        });
+        assert_eq!(app.lines[1].state, LineState::Translating);
+        match mt_rx.try_recv() {
+            Ok(mt::MtReq::Translate { id, dir, beam, .. }) => {
+                assert_eq!(id, 2);
+                assert_eq!(dir, mt::Dir::EnJa);
+                assert_eq!(beam, 4);
+            }
+            _ => panic!("an English line must be translated en→ja in Japanese output mode"),
+        }
+
+        app.on_asr(AsrUi::Partial {
+            open: vec![w("Good morning")],
+            tail: vec![],
+            live: "Good morning".into(),
+            lang: "en".into(),
+        });
+        match mt_rx.try_recv() {
+            Ok(mt::MtReq::Translate { id, dir, beam, .. }) => {
+                assert_eq!(id, 0);
+                assert_eq!(dir, mt::Dir::EnJa);
+                assert_eq!(beam, 1);
+            }
+            _ => panic!("an English draft must preview en→ja in Japanese output mode"),
+        }
+        let out = snap(&app, 120, 32);
+        assert!(out.contains("output · JA"));
+        assert!(out.contains("output JA (mode EN→JA)"));
     }
 
     fn snap(app: &App, w: u16, h: u16) -> String {
@@ -2300,7 +2471,7 @@ mod tests {
         app.live_en = "Tomorrow".into();
         app.listening = true;
         app.started_at = Some(Instant::now());
-        for t in [Tab::Live, Tab::History, Tab::Devices, Tab::Settings] {
+        for t in [Tab::Live, Tab::History, Tab::Settings] {
             app.tab = t;
             println!("\n=== {:?} ===\n{}", t, snap(&app, 100, 26));
         }
@@ -2454,7 +2625,7 @@ mod tests {
             lang: "ja".into(),
         });
         let (rev, epoch) = match mt_rx.try_recv() {
-            Ok(mt::MtReq::Translate { id, rev, epoch, text, beam }) => {
+            Ok(mt::MtReq::Translate { id, rev, epoch, text, beam, .. }) => {
                 assert_eq!(id, 0);
                 assert_eq!(text, "今日は");
                 assert_eq!(beam, 1);
@@ -2546,7 +2717,7 @@ mod tests {
         app.live_at = Instant::now() - Duration::from_secs(1);
         tick(&mut app);
         match mt_rx.try_recv() {
-            Ok(mt::MtReq::Translate { id, rev, epoch: e, text, beam }) => {
+            Ok(mt::MtReq::Translate { id, rev, epoch: e, text, beam, .. }) => {
                 assert_eq!(id, 0);
                 assert_eq!(text, "明日は", "the stale throttle did not block B");
                 assert_eq!(beam, 1, "previews stay greedy");
@@ -2805,7 +2976,8 @@ mod tests {
         assert_eq!(ids, vec![(1, 4), (0, 1)], "beam-4 line first, then the greedy preview");
         // the footer hint carries the hedge beside the active language
         let out = snap(&app, 104, 28);
-        assert!(out.contains("lang JA"), "the badge stays the running language");
+        assert!(out.contains("src JA"), "the badge stays the running language");
+        assert!(out.contains("mode JA→EN"), "the active mode stays visible beside the source");
         assert!(out.contains("lid? EN"), "the hedge is shown as an unconfirmed hint");
     }
 
@@ -3197,9 +3369,10 @@ mod tests {
         });
 
         let narrow = snap(&app, 80, 24);
+        assert!(narrow.contains("Pikachu"), "the speaker name is a clear header");
         assert!(
-            narrow.contains("Pikachu JA It is a fine day, so let us walk in the park."),
-            "80x24 spends the whole width on the English and keeps the speaker tag"
+            narrow.lines().any(|r| r.contains("JA") && r.contains("It is a fine day, so let us walk in the park.")),
+            "80x24 spends the whole width on the English and keeps the language tag"
         );
         // wide CJK glyphs occupy two buffer cells, so compare with the padding stripped
         let flush = |t: &str| t.replace(' ', "");
@@ -3208,7 +3381,7 @@ mod tests {
             "a line without a translation falls back to the spoken source"
         );
         assert!(narrow.contains("s: source"), "the source shortcut is visible at 80x24");
-        for tab in ["1 Live", "2 Hist", "3 Dev", "4 Set"] {
+        for tab in ["1 Live", "2 Hist", "3 Set"] {
             assert!(narrow.contains(tab), "four tabs stay visible: {tab}");
         }
         assert!(narrow.contains("? keys"), "the footer stays");
@@ -3219,13 +3392,13 @@ mod tests {
         let source = snap(&app, 80, 24);
         assert!(flush(&source).contains("今日はいい天気なので、公園を散歩しましょう。"));
         assert!(!source.contains("It is a fine day"), "the English gives way to the source");
-        assert!(source.contains("s: english"), "the heading offers the way back");
+        assert!(source.contains("s: output"), "the heading offers the way back");
 
         // back to English; the wide terminal keeps both texts on one aligned row
         handle_key(&mut app, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
         assert!(!app.src_view);
         let wide = snap(&app, 120, 32);
-        assert!(wide.contains("source") && wide.contains("english"), "wide keeps both headings");
+        assert!(wide.contains("source") && wide.contains("output · EN"), "wide keeps both headings");
         assert!(
             wide.lines()
                 .any(|r| r.contains('│') && flush(r).contains("散歩") && r.contains("fine day")),
@@ -3236,6 +3409,47 @@ mod tests {
             wide.lines().any(|r| r.contains("This English sentence") && r.contains("owns the row.")),
             "an English pass-through line takes the full width instead of half the window"
         );
+    }
+
+    /// Speaker names are separate colour badges; source and output columns keep one divider
+    /// position on every paired row regardless of speaker name length.
+    #[test]
+    fn speaker_headers_are_colored_and_columns_stay_aligned() {
+        let (mut app, _mt) = App::new_test();
+        app.listening = true;
+        app.lines.push(Line {
+            id: 1, db_id: None, lang: "ja".into(), p: 0.9, speaker: 1,
+            src: "短い文。".into(), en: "A short sentence.".into(), t0: 0.0, state: LineState::Done,
+        });
+        app.lines.push(Line {
+            id: 2, db_id: None, lang: "ja".into(), p: 0.9, speaker: 2,
+            src: "別の話者が話しています。".into(), en: "Another speaker is talking.".into(),
+            t0: 1.0, state: LineState::Done,
+        });
+        let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        term.draw(|f| ui::draw(f, &app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut cols = Vec::new();
+        for y in 0..24 {
+            for x in 0..120 {
+                let sym = buf.cell((x, y)).map(|c| c.symbol()).unwrap_or("");
+                if sym == "│" {
+                    cols.push(x);
+                    break;
+                }
+            }
+        }
+        let wide = snap(&app, 120, 24);
+        assert!(wide.contains("Pikachu") && wide.contains("Bulbasaur"), "each block names its speaker");
+        assert!(wide.contains("▌"), "speaker blocks carry the coloured gutter");
+        assert!(cols.len() >= 3, "headings plus paired rows carry a divider: {cols:?}");
+        assert!(cols.windows(2).all(|w| w[0] == w[1]), "divider column drifted: {cols:?}");
+        let colors: Vec<_> = (1..=6).map(theme::speaker_color).collect();
+        for i in 0..colors.len() {
+            for j in i + 1..colors.len() {
+                assert_ne!(colors[i], colors[j], "speaker colours must differ");
+            }
+        }
     }
 
     /// English breaks between words; only a token longer than a whole row is hard-broken, and
@@ -3323,7 +3537,7 @@ impl App {
             level: 0.0,
             level_smooth: 0.0,
             trans_on: true,
-            lang_mode: asr::LangMode::Auto,
+            out_mode: OutputMode::JaEn,
             beam: 4,
             threads: 8,
             history: Vec::new(),

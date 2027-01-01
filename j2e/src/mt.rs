@@ -1,8 +1,8 @@
-//! Japanese → English machine translation: ZeroPoint-MT-ja-en-0.06B (int8 ONNX, Apache-2.0).
-//!
-//! Encoder–decoder transformer: d_model 512 · 8 heads · 12 enc / 2 dec layers · SwiGLU · RoPE.
-//! The decoder runs one step at a time with a KV cache; decoding is beam search (`beam` 4 by default).
-//! Source tokenizer: Unigram (SentencePiece-style, 12k) re-implemented with Viterbi + byte fallback.
+//! Japanese ↔ English machine translation: paired ZeroPoint-MT-0.06B int8 models (Apache-2.0),
+//! ja→en and en→ja. Both are the same encoder–decoder transformer: d_model 512 · 8 heads ·
+//! 12 enc / 2 dec layers · SwiGLU · RoPE. The decoder runs one step at a time with a KV cache;
+//! decoding is beam search (`beam` 4 by default). Source tokenizer: Unigram (SentencePiece-style)
+//! re-implemented with Viterbi + byte fallback.
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_char, c_void};
 use std::path::Path;
@@ -623,6 +623,28 @@ impl Drop for Mt {
     }
 }
 
+/// Translation direction; one resident model per direction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dir {
+    JaEn,
+    EnJa,
+}
+
+impl Dir {
+    pub fn name(self) -> &'static str {
+        match self {
+            Dir::JaEn => "ja→en",
+            Dir::EnJa => "en→ja",
+        }
+    }
+    fn subdir(self) -> &'static str {
+        match self {
+            Dir::JaEn => "zeropoint-mt-ja-en-0.06b",
+            Dir::EnJa => "zeropoint-mt-en-ja-0.06b",
+        }
+    }
+}
+
 /// Requests handed to the MT worker thread.
 ///
 /// `id` is the committed line the request belongs to, or `0` for the speculative preview of the
@@ -630,7 +652,7 @@ impl Drop for Mt {
 /// both come back with the reply, so a superseded or earlier-session result can be dropped and
 /// never lands in a newer draft, a newer line or a new session.
 pub enum MtReq {
-    Translate { id: u64, rev: u64, epoch: u64, text: String, beam: usize },
+    Translate { id: u64, rev: u64, epoch: u64, text: String, beam: usize, dir: Dir },
 }
 
 impl MtReq {
@@ -779,16 +801,26 @@ impl Drop for MtConsumer {
     }
 }
 
-/// MT worker: loads the model once, then runs the scheduled requests — committed lines ahead of
-/// the latest single preview, over the bounded shared queue (`MtHandle` ↔ `MtConsumer`).
+/// MT worker: loads the active direction at startup and the other direction only on first use,
+/// then runs the scheduled requests — committed lines ahead of the latest single preview, over
+/// the bounded shared queue (`MtHandle` ↔ `MtConsumer`). This keeps startup faster and avoids
+/// holding both ~70 MB int8 models in memory when one mode is used. ponytail: both stay cached
+/// after a mode switch rather than thrashing model loads.
 pub fn worker(
-    dir: std::path::PathBuf,
+    models_dir: std::path::PathBuf,
     dll: std::path::PathBuf,
     threads: i32,
+    initial: Dir,
     rx: MtConsumer,
     tx: Sender<BgMsg>,
 ) {
-    let mt = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Mt::load(&dir, &dll, threads))) {
+    let load = |d: Dir| Mt::load(&models_dir.join(d.subdir()), &dll, threads);
+    let mut models: [Option<Mt>; 2] = [None, None];
+    let idx = |d: Dir| match d {
+        Dir::JaEn => 0usize,
+        Dir::EnJa => 1usize,
+    };
+    let first = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(initial))) {
         Ok(Ok(m)) => m,
         Ok(Err(e)) => {
             let _ = tx.send(BgMsg::MtStatus(Err(e)));
@@ -799,10 +831,39 @@ pub fn worker(
             return;
         }
     };
+    models[idx(initial)] = Some(first);
     let _ = tx.send(BgMsg::MtStatus(Ok(())));
-    while let Some(MtReq::Translate { id, rev, epoch, text, beam }) = rx.recv() {
+    while let Some(MtReq::Translate { id, rev, epoch, text, beam, dir }) = rx.recv() {
+        let slot = idx(dir);
+        if models[slot].is_none() {
+            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(dir)));
+            match loaded {
+                Ok(Ok(m)) => models[slot] = Some(m),
+                Ok(Err(e)) => {
+                    let _ = tx.send(BgMsg::Translation {
+                        id,
+                        rev,
+                        epoch,
+                        result: Err(format!("load {}: {e}", dir.name())),
+                        ms: 0,
+                    });
+                    continue;
+                }
+                Err(_) => {
+                    let _ = tx.send(BgMsg::Translation {
+                        id,
+                        rev,
+                        epoch,
+                        result: Err(format!("load {}: translator panicked", dir.name())),
+                        ms: 0,
+                    });
+                    continue;
+                }
+            }
+        }
         let t0 = std::time::Instant::now();
-        let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mt.translate(&text, beam))) {
+        let model = models[slot].as_ref().expect("direction model just ensured");
+        let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.translate(&text, beam))) {
             Ok(r) => r,
             Err(_) => Err("translation worker panicked (see panic.log)".to_string()),
         };
@@ -812,7 +873,6 @@ pub fn worker(
     // the UI is gone: no further request can arrive and nothing is left in flight
     let _ = tx.send(BgMsg::MtDown("MT worker stopped".into()));
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -840,6 +900,7 @@ mod tests {
             epoch: 1,
             text: text.into(),
             beam: if id == 0 { 1 } else { 4 },
+            dir: Dir::JaEn,
         };
         let mut q = Queue::new();
         assert!(q.push(req(0, "draft one")).is_none());
@@ -871,6 +932,7 @@ mod tests {
             epoch: 1,
             text: text.into(),
             beam: if id == 0 { 1 } else { 4 },
+            dir: Dir::JaEn,
         };
         let (tx, rx) = mt_channel();
         let _ = tx.send(req(0, "draft one"));
@@ -889,7 +951,7 @@ mod tests {
     /// pending set bounded, and every evicted committed line is returned for per-line reporting.
     #[test]
     fn queue_bounds_pending_finals_and_reports_the_dropped_one() {
-        let req = |id: u64| MtReq::Translate { id, rev: 0, epoch: 1, text: "x".into(), beam: 4 };
+        let req = |id: u64| MtReq::Translate { id, rev: 0, epoch: 1, text: "x".into(), beam: 4, dir: Dir::JaEn };
         let (tx, rx) = mt_channel(); // stalled consumer: nothing is ever popped
         for id in 1..=MAX_PENDING_FINALS as u64 {
             assert!(tx.send(req(id)).unwrap().is_none(), "within the bound nothing is dropped");
@@ -915,7 +977,7 @@ mod tests {
         let (tx, rx) = mt_channel();
         drop(rx);
         assert!(
-            tx.send(MtReq::Translate { id: 1, rev: 0, epoch: 1, text: "x".into(), beam: 4 }).is_err(),
+            tx.send(MtReq::Translate { id: 1, rev: 0, epoch: 1, text: "x".into(), beam: 4, dir: Dir::JaEn }).is_err(),
             "a dead worker is reported at the hand-off"
         );
         let (tx, rx) = mt_channel();
