@@ -53,7 +53,7 @@ open for ~6 seconds, or no audio arrives for ~1.25 seconds, J2E finalizes the cu
 
 | Tab | Contents |
 |---|---|
-| **1 Live** | Speaker badges and coloured gutters, aligned source/output columns below 100 columns, live ticker |
+| **1 Live** | Speaker badges and coloured gutters, aligned source/output columns (single column below 100 cols), live ticker |
 | **2 History** | Saved source/output pairs, time, speaker badge, language, filter, copy, export |
 | **3 Settings** | Editable options plus a compact **Device & models** summary |
 
@@ -92,7 +92,14 @@ Settings save immediately to `state.db`:
 | 2 | **Mode** | `JA→EN` / `EN→JA` (`output_mode`: `ja-en` / `en-ja`) |
 | 3 | **Mode rule** | Read-only direction/pass-through summary |
 | 4 | **Beam width** | `4` quality / `1` speed (`beam`) |
-| 5–9 | **Device & models** | Read-only ASR, MT, speaker, thread, and data-folder information |
+| 5 | **ASR model** | Read-only tinyasr `ja` + `en` models |
+| 6 | **MT model** | Read-only ZeroPoint-MT 0.06B int8 `JA↔EN` |
+| 7 | **Speakers** | Read-only CAM++ clusters, Pokémon names, colours |
+| 8 | **Threads** | Read-only automatic thread count |
+| 9 | **Data folder** | Read-only portable vs `%LOCALAPPDATA%` storage |
+
+Below the setting rows, the same tab shows a read-only **Device & models** block: capture
+device/format/state, ASR/language-ID, speaker model, and MT state.
 
 `last_lang` remembers the last source language. Speaker IDs are numeric in SQLite; Pokémon names
 and colours are display labels only.
